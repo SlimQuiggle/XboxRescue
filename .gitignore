@@ -1,0 +1,14 @@
+node_modules/
+dist/
+release*/
+smoke-dist/
+test-data/
+*.log
+*.tmp
+*.bin
+*.zip
+.env*
+*.tsbuildinfo
+/home.png
+/linked.png
+/*-new.png
