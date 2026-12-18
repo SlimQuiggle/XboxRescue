@@ -1,8 +1,9 @@
-import { app, BrowserWindow, ipcMain, safeStorage, shell, session, clipboard } from 'electron'
+import { app, BrowserWindow, ipcMain, safeStorage, shell, session, clipboard, dialog, Notification } from 'electron'
 import { join } from 'node:path'
 import fs from 'node:fs'
 import { Account } from './api.ts'
-import { Notice, Observation, checkPower, safeError, wait, type Box, type Power } from './core.ts'
+import { diagnose } from './diagnostics.ts'
+import { Notice, DeliveryError, Observation, ChangeWatch, activityInfo, checkPower, safeError, wait, type Box, type Power } from './core.ts'
 declare const TEST_BUILD: boolean
 if (TEST_BUILD) app.setPath('userData', join(process.cwd(), 'test-data'))
 app.setName('Xbox Rescue')
@@ -23,8 +24,10 @@ if (!TEST_BUILD && !app.requestSingleInstanceLock()) {
     .catch(() => app.quit())
 }
 
-let dash: BrowserWindow, auth: Account | undefined
+let dash: BrowserWindow, auth: Account | undefined, watch: ChangeWatch | undefined
 const state = {
+  watchUntil: 0,
+  watchResult: '',
   signed: false,
   login: false,
   code: '',
@@ -58,9 +61,9 @@ function log(entry: string) {
     const recent = fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').slice(0, 59) : []
     save(
       'activity.log',
-      [new Date().toLocaleTimeString('en-US', { hour12: false }) + '  ' + entry, ...recent].join('\n'),
+      [new Date().toISOString() + '  ' + entry, ...recent].join('\n'),
     )
-  } catch {}
+  } catch { console.warn('Could not write the local activity log.') }
   push()
 }
 function problem(e: unknown) {
@@ -72,16 +75,55 @@ function problem(e: unknown) {
 function current() {
   return state.boxes.find((b) => b.id === state.selected)
 }
-async function refresh() {
+function stopWatch(message = '') {
+  watch = undefined
+  state.watchUntil = 0
+  state.watchResult = message
+}
+function beginWatch() {
+  const box = current()
+  if (!box || !state.signed || state.busy || state.refreshing || !state.seen ||
+      !['On','ConnectedStandby','Off'].includes(box.power)) return
+  watch = new ChangeWatch(box)
+  watch.observe(box)
+  state.watchUntil = watch.until
+  state.watchResult = ''
+  log('Watching reported status for one hour')
+}
+function updateWatch(box?: Box) {
+  if (!watch) return
+  const result = watch.observe(box)
+  if (result === 'waiting') return
+  if (result === 'ended') {
+    stopWatch('Watch ended. No confirmed change.')
+    return
+  }
+  const message = result === 'power'
+    ? 'Xbox reports power back on. Check activity before trying Remote Play.'
+    : 'New Xbox activity reported. Someone may be playing.'
+  stopWatch(message)
+  log('Watch detected a change in ' + result)
+  if (!TEST_BUILD && !dash.isDestroyed()) {
+    dash.flashFrame(true)
+    if (Notification.isSupported()) {
+      const note = new Notification({ title:'Xbox Rescue', body:message })
+      note.on('click', () => { if (!dash.isDestroyed()) { dash.show(); dash.focus() } })
+      note.show()
+    }
+  }
+}
+async function refresh(background = false) {
   if (!auth || !state.signed || state.busy || state.refreshing) return
   const a = auth
   state.refreshing = true
-  state.message = ''
-  state.success = false
-  state.error = ''
+  if (!background) {
+    state.message = ''
+    state.success = false
+    state.error = ''
+  }
   push()
   try {
-    const list = await a.list()
+    const list = background ? state.boxes : await a.list()
     if (a !== auth) return
     state.boxes = list
     if (!current()) {
@@ -91,15 +133,23 @@ async function refresh() {
       } else state.selected = list.length === 1 ? list[0].id : ''
     }
     const target = current()
+    if (watch && target?.id !== watch.id) stopWatch()
     if (target) {
-      const b = await a.status(target.id).catch(() => null)
+      const b = await a.status(target.id)
+      await a.describe(b)
       if (a !== auth) return
-      if (b) Object.assign(target, b)
+      Object.assign(target, b)
+      updateWatch(target)
     }
     state.seen = Date.now()
     if (!list.length)
       state.error = 'No linked consoles. Check your saved profile and Remote features, then refresh.'
-    log(list.length ? 'Console list updated' : 'No linked consoles')
+    if (!background) log(list.length ? 'Console list updated' : 'No linked consoles')
+  } catch (e) {
+    if (a !== auth) return
+    state.seen = 0
+    updateWatch()
+    if (!background) throw e
   } finally {
     if (auth === a) {
       state.refreshing = false
@@ -137,6 +187,7 @@ async function login() {
 }
 function signOut() {
   if (state.busy) return
+  stopWatch()
   auth?.close()
   auth = undefined
   Object.assign(state, {
@@ -158,6 +209,7 @@ async function reboot(selected: string) {
   const a = auth,
     b = current()
   if (state.busy || state.refreshing || !a || !b || !state.signed || selected !== b.id) return
+  stopWatch()
   state.busy = true
   state.error = ''
   state.success = false
@@ -175,22 +227,31 @@ async function reboot(selected: string) {
   const run = async (cmd: Power) => {
     checkPower(b, cmd)
     report(cmd === 'WakeUp' ? 'Waking the Xbox…' : 'Sending restart request…')
-    const id = await a.send(selected, cmd)
+    let id: string | undefined
+    let failure: DeliveryError | undefined
+    try {
+      id = await a.send(selected, cmd)
+    } catch (e) {
+      if (!(e instanceof DeliveryError) || cmd !== 'Reboot') throw e
+      failure = e
+    }
     const start = Date.now(),
       obs = new Observation()
-    log(cmd === 'WakeUp' ? 'Wake requested' : 'Restart requested')
+    log(failure ? 'Restart delivery failed · ErrorCallingWNS' : cmd === 'WakeUp' ? 'Wake requested' : 'Restart requested')
     report(
-      cmd === 'WakeUp' ? 'Waiting for the Xbox to wake…' : 'Restart requested. Waiting for shutdown…',
+      failure ? 'ErrorCallingWNS · Delivery failed. Checking power for 45 seconds without resending…'
+        : cmd === 'WakeUp' ? 'Waiting for the Xbox to wake…' : 'Restart requested. Waiting for shutdown…',
     )
     while (Date.now() - start < (cmd === 'WakeUp' ? 60000 : 150000)) {
       await wait(TEST_BUILD ? 110 : 4000)
       const [box, op] = await Promise.all([
         a.status(selected).catch(() => null),
-        obs.confirmed ? undefined : a.operation(selected, id).catch(() => null),
+        !id || obs.confirmed ? undefined : a.operation(selected, id).catch(() => null),
       ])
       if (box) update(box)
       const result = obs.step(op, box?.power, Date.now() - start, cmd)
       if (result !== 'waiting') return result
+      if (failure && !obs.away && Date.now() - start >= (TEST_BUILD ? 250 : 45000)) throw failure
       if (cmd === 'Reboot' && obs.away)
         report(obs.onCount ? 'Back online. Verifying…' : 'Xbox went offline. Waiting for startup…')
       else if (!box) report('Waiting for a response from Xbox…')
@@ -214,6 +275,21 @@ async function reboot(selected: string) {
     }
     if (!['On', 'Unknown'].includes(b.power))
       throw new Notice('Power status changed. Refresh and try again when online.')
+    if (activityInfo(b).warn) {
+      await a.describe(b)
+      push()
+      const { label, detail } = activityInfo(b)
+      const answer = await dialog.showMessageBox(dash, {
+        type: 'warning', title: 'Xbox Rescue', message: label + ' · ' + b.name,
+        detail: detail + '\nRestarting will disconnect anyone playing and may lose unsaved progress.',
+        buttons: ['Cancel', 'Restart anyway'], defaultId: 0, cancelId: 0,
+      })
+      if (answer.response !== 1) return report('Cancelled. No restart sent.')
+      const previous = { ...b }
+      update(await a.status(selected))
+      if (b.power !== 'On' || b.focus !== previous.focus || b.playing !== previous.playing)
+        throw new Notice('Activity changed. No restart sent. Check the console again.')
+    }
     const start = Date.now()
     const result = await run('Reboot')
     if (result === 'returned') {
@@ -254,8 +330,32 @@ async function panel(key: string, arg: any) {
     case 'refresh':
       void refresh().catch(problem)
       break
+    case 'watch':
+      if (arg === state.selected && !watch) beginWatch()
+      break
+    case 'stopWatch':
+      stopWatch()
+      break
+    case 'diagnose': {
+      const a = auth
+      if (!a || state.busy || state.refreshing || !state.signed || current()?.id !== arg)
+        throw new Notice('Wait for the console check to finish.')
+      state.refreshing = true
+      push()
+      try {
+        const report = await diagnose(a, arg)
+        if (a !== auth || current()?.id !== arg) throw new Notice('Console selection changed.')
+        return report
+      } finally {
+        if (a === auth) {
+          state.refreshing = false
+          push()
+        }
+      }
+    }
     case 'choose':
       if (!state.busy && !state.refreshing && state.boxes.some((b) => b.id === arg)) {
+        stopWatch()
         state.selected = arg
         state.message = ''
         void refresh().catch(problem)
@@ -278,6 +378,17 @@ async function launch() {
       state.error = 'Saved session unavailable. Please sign in again.'
     }
   }
+  if (!TEST_BUILD && process.argv.includes('--diagnose')) {
+    const run = async (a: Account) => {
+      const boxes = await a.list()
+      if (boxes.length !== 1) throw new Notice('Choose a console in Xbox Rescue.')
+      return diagnose(a, boxes[0].id)
+    }
+    const result = auth ? await run(auth).catch(e => ({error:safeError(e)})) : {error:'Sign in to Xbox Rescue first.'}
+    save('diagnostics.log', JSON.stringify(result, null, 2))
+    app.quit()
+    return
+  }
   ipcMain.handle('rescue', async (e, key, arg) => {
     try {
       if (e.senderFrame !== e.sender.mainFrame || e.sender !== dash.webContents)
@@ -290,9 +401,9 @@ async function launch() {
   dash = new BrowserWindow({
     title: 'Xbox Rescue',
     width: 478,
-    height: 568,
+    height: 658,
     minWidth: 415,
-    minHeight: 525,
+    minHeight: 590,
     autoHideMenuBar: true,
     backgroundColor: '#0d1418',
     show: false,
@@ -310,8 +421,20 @@ async function launch() {
     if (!TEST_BUILD) dash.show()
   })
   dash.on('closed', () => app.quit())
+  dash.on('focus', () => dash.flashFrame(false))
   await dash.loadFile(join(__dirname, 'index.html'))
-  if (state.signed) void refresh().catch(problem)
+  if (state.signed) {
+    await refresh().catch(problem)
+    if (!TEST_BUILD && process.argv.includes('--watch') && state.boxes.length === 1) beginWatch()
+  }
+  if (!TEST_BUILD) setInterval(() => {
+    if (watch && Date.now() >= watch.until) {
+      stopWatch('Watch ended. No confirmed change.')
+      push()
+    }
+    if (current() && !dash.isDestroyed() && (watch || (dash.isVisible() && !dash.isMinimized())))
+      void refresh(true).catch(problem)
+  }, 30000)
   if (TEST_BUILD) await smoke()
 }
 async function smoke() {

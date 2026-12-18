@@ -2,7 +2,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Account, timed } from './src/api.ts'
-import { Notice, Observation, boxInfo, checkPower, safeError } from './src/core.ts'
+import { diagnose } from './src/diagnostics.ts'
+import { Notice, Observation, ChangeWatch, boxInfo, checkPower, safeError, activityInfo, DeliveryError } from './src/core.ts'
 
 // Fail closed if new production HTTP calls appear outside a per-test stub.
 globalThis.fetch = async () => {
@@ -57,6 +58,80 @@ function replies(t, ...queue) {
   t.after(() => assert.equal(queue.length, 0, 'Not all mocked replies consumed'))
   return calls
 }
+
+function diagnosticsAccount(region = 'https://example.xboxlive.com/') {
+  const a = fakeAccount()
+  a.linked.set(target.id, target)
+  a.ms.getGssvToken = async () => ({data:{Token:'secret-ticket'}})
+  a.ms.getStreamToken = async () => ({getDefaultRegion:()=>({baseUri:region}),data:{gsToken:'private-bearer'}})
+  return a
+}
+
+test('a watch ignores unchanged records, a missing signal and transient activity', () => {
+  const box = boxInfo(target)
+  const watch = new ChangeWatch(box)
+  const next = {...box,focus:'Other!Game'}
+  for (const sample of [box,undefined,box,{...box,power:'Unknown'},box,box,next,undefined,next,{...box,focus:''},next])
+    assert.equal(watch.observe(sample),'waiting')
+  assert.equal(watch.observe(next),'activity')
+})
+
+test('a watch needs two on readings after a power transition and stops at expiry or a different console', () => {
+  const box = boxInfo(target)
+  const watch = new ChangeWatch(box,0)
+  for (const sample of [box,{...box,power:'ConnectedStandby'},box,undefined,box])
+    assert.equal(watch.observe(sample,1000),'waiting')
+  assert.equal(watch.observe(box,2000),'power')
+  assert.equal(watch.observe(box,3600000),'ended')
+  assert.equal(watch.observe({...box,id:'other'},3000),'ended')
+})
+
+test('diagnostics only read management, streaming catalog and session status', async t => {
+  const a = diagnosticsAccount()
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push([url,init.method])
+    if (url.includes('/consoles/')) return Response.json(target)
+    if (url.endsWith('/v6/servers/home')) return Response.json({results:[
+      {serverId:'other',powerState:'Off'},
+      {serverId:target.id,powerState:'On',wirelessWarning:false,outOfHomeWarning:true},
+    ]})
+    return Response.json({sessions:[{sessionId:'private-key'}]})
+  })
+  const report=await diagnose(a, target.id)
+  assert.equal(report.consoleReport.data.foreground,true)
+  assert.deepEqual(report.remotePlay.data,{listed:true,power:'On',wireless:false,away:true,sessions:1})
+  assert.deepEqual(calls.sort(),[
+    ['https://example.xboxlive.com/v5/sessions/home/active','GET'],
+    ['https://example.xboxlive.com/v6/servers/home','GET'],
+    [management+'/consoles/box-1','GET'],
+  ])
+  assert.doesNotMatch(JSON.stringify(report),/box-1|Shared Xbox|Example|secret|private|fake-web/)
+})
+
+test('diagnostics fail closed for unlinked targets and untrusted streaming hosts', async t => {
+  const a = diagnosticsAccount('https://example.xboxlive.com.invalid')
+  const calls = replies(t,target)
+  await assert.rejects(diagnose(a,'other'),/linked console/)
+  const report = await diagnose(a, target.id)
+  assert.equal(report.consoleReport.data.power,'On')
+  assert.match(report.remotePlay.error,/Unexpected/)
+  assert.equal(calls.length,1)
+})
+
+test('a failed session query never reports zero or another console as the target', async t => {
+  const a=diagnosticsAccount()
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(url.endsWith('/active')) return new Response(null,{status:503})
+    if(url.includes('/consoles/'))return new Response(null,{status:403})
+    return Response.json({results:[{serverId:'other',powerState:'On'}]})
+  })
+  const report=await diagnose(a,target.id)
+  assert.equal(report.consoleReport.data,null)
+  assert.equal(report.remotePlay.data.listed,false)
+  assert.equal(report.remotePlay.data.power,'Unknown')
+  assert.equal(report.remotePlay.data.sessions,null)
+})
 
 test('device flow exposes the user code only and does not persist after sign-out', async (t) => {
   const a = fakeAccount()
@@ -142,6 +217,46 @@ test('console discovery, reboot and status use only the management service', asy
   assert.equal(calls[3].headers['x-xbl-opId'], 'ours')
   assert.equal(calls[3].headers['x-xbl-deviceId'], target.id)
   assert.equal(calls[3].headers['x-xbl-contract-version'], '3')
+})
+
+test('WNS errors on wake and restart are actionable, sanitized and not replayed', async (t) => {
+  const error = { status: {errorCode: 'ErrorCallingWNS', errorMessage: 'private'} }
+  const calls = replies(t, error, error, error)
+  const a = fakeAccount()
+  for (const cmd of ['WakeUp','Reboot']) {
+    await assert.rejects(a.send(target.id, cmd), e =>
+      e instanceof DeliveryError && !e.message.includes('private') &&
+      e.message.includes(cmd === 'WakeUp' ? 'No restart sent' : 'Restart unverified'))
+  }
+  await assert.rejects(a.status(target.id), e => e instanceof Notice && !(e instanceof DeliveryError))
+  assert.equal(calls.length, 3)
+})
+
+test('missing foreground data never means idle and stale app metadata is discarded', async (t) => {
+  const a = fakeAccount()
+  replies(t, {result:[target]}, {powerState:'On'})
+  await a.list()
+  const box = await a.status(target.id)
+  assert.equal(activityInfo(box).label, 'Player activity unknown')
+  assert.equal(activityInfo({...box,playing:true}).label, 'Media playing')
+  assert.equal(activityInfo(boxInfo({...target,focusAppAumid:'Dashboard!App'})).label, 'Dashboard open')
+})
+
+test('only exact foreground matches provide a game title and a failed lookup still warns', async (t) => {
+  const calls = replies(t, {result:[
+    {aumid:'Example!Other',name:'Unrelated'},
+    {aumid:'example!game',name:'Demo game',isGame:true},
+  ]}, 403)
+  const box = boxInfo(target)
+  const a = fakeAccount()
+  await a.describe(box)
+  assert.deepEqual(activityInfo(box), {warn:true,label:'Game open',detail:'Demo game'})
+  await a.describe(box)
+  const other = boxInfo({...target,id:'other'})
+  await a.describe(other)
+  assert.equal(activityInfo(other).warn,true)
+  assert.equal(other.title,'')
+  assert.equal(calls.length,2)
 })
 
 test('reject mismatched console identities and missing IDs', async (t) => {

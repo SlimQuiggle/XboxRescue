@@ -1,6 +1,6 @@
 import { Msal, TokenStore } from 'xal-node'
 import { randomUUID } from 'node:crypto'
-import { Notice, boxInfo, type Power } from './core.ts'
+import { Notice, DeliveryError, activityInfo, boxInfo, matchTitle, type Power, type Box } from './core.ts'
 
 export async function request(
   service: string,
@@ -177,6 +177,7 @@ export class Account {
       throw e
     }
     const error = data?.status?.errorCode
+    if (error === 'ErrorCallingWNS' && path === '/commands') throw new DeliveryError(body.command)
     if (!data || (error && error !== 'OK'))
       throw new Notice(
         'Xbox management · ' +
@@ -192,9 +193,24 @@ export class Account {
   }
   async status(id: string) {
     const x = await this.remote('/consoles/' + encodeURIComponent(id))
-    const b = boxInfo({ ...this.linked.get(id), id, powerState: 'Unknown', ...(x.result ?? x) })
+    const b = boxInfo({ ...this.linked.get(id), id, powerState: 'Unknown', focusAppAumid: '', playbackState: '', ...(x.result ?? x) })
     if (b.id !== id) throw new Notice('Console identity changed. Refresh the list.')
     return b
+  }
+  private lastTitle?: Pick<Box, 'id' | 'focus' | 'game' | 'title'>
+  async describe(box: Box) {
+    if (!box.focus || !activityInfo(box).warn) return
+    if (this.lastTitle && this.lastTitle.id === box.id && this.lastTitle.focus === box.focus) {
+      Object.assign(box, this.lastTitle)
+      return
+    }
+    // Keep only the foreground title in memory. Never send the library to the window or log.
+    try {
+      const x = await timed(this.remote('/lists/installedApps?deviceId=' + encodeURIComponent(box.id)), 'Title unavailable', 2500)
+      if (Array.isArray(x.result)) matchTitle(box, x.result)
+      const { id, focus, game, title } = box
+      this.lastTitle = { id, focus, game, title }
+    } catch { /* The foreground signal is enough to warn before restarting. */ }
   }
   async send(id: string, command: Power) {
     const x = await this.remote('/commands', {

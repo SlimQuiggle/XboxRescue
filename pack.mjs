@@ -16,7 +16,7 @@ import { createPackageFromFiles, extractFile } from '@electron/asar'
 import electron from 'electron'
 
 const root = import.meta.dirname
-const release = join(root, 'release-1.1')
+const release = join(root, 'release-1.4')
 const name = 'Xbox Rescue'
 const portable = join(release, name)
 const runtime = dirname(electron)

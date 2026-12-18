@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Activity,
+  Gamepad2,
   Check,
   Copy,
   ExternalLink,
@@ -10,8 +11,13 @@ import {
   LogOut,
   CircleCheck,
   TriangleAlert,
+  ArrowLeft,
+  Radio,
+  Bell,
+  BellOff,
 } from 'lucide-react'
-import type { Box } from './core.ts'
+import { activityInfo, type Box } from './core.ts'
+import type { Diagnostics } from './diagnostics.ts'
 import './view.css'
 const bridge = (window as any).rescue
 
@@ -65,7 +71,43 @@ function ConsoleArt() {
     </svg>
   )
 }
+function Report({ report }: { report: Diagnostics }) {
+  const m = report.consoleReport.data
+  const r = report.remotePlay.data
+  const onOff = (v: boolean | null) => v == null ? 'Unknown' : v ? 'Enabled' : 'Disabled'
+  const warning = (v: boolean | null) => v == null ? 'Unknown' : v ? 'Warning' : 'None reported'
+  return (
+    <>
+      <dl>
+        <dt>Console management</dt>
+        {m ? <>
+          <div><dt>Reported power</dt><dd>{m.power}</dd></div>
+          <div><dt>Remote management</dt><dd>{onOff(m.management)}</dd></div>
+          <div><dt>Console streaming</dt><dd>{onOff(m.streaming)}</dd></div>
+          <div><dt>Foreground app</dt><dd>{m.foreground ? 'Detected' : 'Unknown'}</dd></div>
+          <div><dt>Media playback</dt><dd>{m.playback}</dd></div>
+        </> : <dd className="error">{report.consoleReport.error}</dd>}
+      </dl>
+      <dl>
+        <dt>Remote Play</dt>
+        {r ? <>
+          <div><dt>Console listing</dt><dd>{r.listed ? 'Listed · ' + r.power : 'Missing'}</dd></div>
+          {r.listed && <>
+            <div><dt>Wi-Fi warning</dt><dd>{warning(r.wireless)}</dd></div>
+            <div><dt>Away from home</dt><dd>{warning(r.away)}</dd></div>
+          </>}
+          <div><dt>Your active sessions</dt><dd>{r.sessions == null ? 'Unknown' : r.sessions === 0 ? 'None reported' : r.sessions}</dd></div>
+        </> : <dd className="error">{report.remotePlay.error}</dd>}
+      </dl>
+      <p>Xbox can report power as on even when commands fail. This check reads cloud records and leaves the console alone.</p>
+      <footer>Checked {new Date(report.checked).toLocaleTimeString()}</footer>
+    </>
+  )
+}
 function Panel() {
+  const [details, show] = useState(false)
+  const [report, record] = useState<Diagnostics>()
+  const [checking, checkingNow] = useState(false)
   const [state, set] = useState<any>(),
     [error, issue] = useState(''),
     [copied, mark] = useState(false)
@@ -79,6 +121,17 @@ function Panel() {
   async function act(key: string, arg?: string) {
     issue('')
     try {
+      if (key === 'diagnose') {
+        show(true)
+        checkingNow(true)
+        record(undefined)
+        try {
+          record(await bridge.call(key, arg))
+        } finally {
+          checkingNow(false)
+        }
+        return
+      }
       await bridge.call(key, arg)
       if (key === 'copy') {
         mark(true)
@@ -89,15 +142,16 @@ function Panel() {
     }
   }
   if (!state) return <main>{error || 'Loading…'}</main>
-  const { signed, boxes, selected, refreshing, busy, code, login, seen, message, success } = state
+  const { signed, boxes, selected, refreshing, busy, code, login, seen, message, success, watchUntil, watchResult } = state
   const b: Box | undefined = boxes.find((box: Box) => box.id === selected)
   const locked = busy || refreshing
   const sleep = b?.power === 'ConnectedStandby'
+  const activity = b && seen && b.power === 'On' ? activityInfo(b) : null
   const blocked =
-    !b || locked || b.manage === false || !['ConnectedStandby', 'On', 'Unknown'].includes(b.power)
+    !b || !seen || locked || b.manage === false || !['ConnectedStandby', 'On', 'Unknown'].includes(b.power)
   const status =
     (
-      { On: 'Online', ConnectedStandby: 'Asleep', Off: 'Offline', SystemUpdate: 'Updating' } as Record<
+      { On: 'Reported on', ConnectedStandby: 'Asleep', Off: 'Reported off', SystemUpdate: 'Updating' } as Record<
         string,
         string
       >
@@ -111,6 +165,23 @@ function Panel() {
           ? 'Please wait for the system update to finish.'
           : 'Restarting interrupts anyone playing.'
   const err = error || state.error
+  if (details && signed && b) return (
+    <main className="details">
+      <header>
+        <button aria-label="Back to Xbox Rescue" disabled={checking} onClick={() => { show(false); issue('') }}><ArrowLeft /></button>
+        Connection details
+        <button disabled={locked || checking} className="quiet" onClick={() => act('diagnose', selected)}>
+          <RefreshCw className={checking ? 'spin' : ''} /> Recheck
+        </button>
+      </header>
+      <section>
+        <h1>{b.name}</h1>
+        {checking ? <p role="status">Checking Xbox management and Remote Play…</p>
+          : error ? <p role="alert" className="error">{error}</p>
+          : report && <Report report={report} />}
+      </section>
+    </main>
+  )
   return (
     <main>
       <header>
@@ -151,8 +222,8 @@ function Panel() {
               <div className="meta">
                 {b && (
                   <>
-                    <span className={b.power === 'On' ? 'dot online' : 'dot'} />
-                    {status}
+                    <span className={seen && b.power === 'On' ? 'dot online' : 'dot'} />
+                    {seen ? status : refreshing ? 'Checking…' : 'Status unavailable'}
                     <span>·</span>
                     {b.model.replace(/^XboxSeries([XS])$/, 'Xbox Series $1')}
                   </>
@@ -169,9 +240,18 @@ function Panel() {
                 </button>
               </div>
             </div>
+            {activity && (
+              <div className={'activity' + (activity.warn ? ' caution' : '')}>
+                <Gamepad2 size={22} />
+                <div>
+                  <strong>{activity.label}</strong>
+                  <span title={activity.detail}>{activity.detail}</span>
+                </div>
+              </div>
+            )}
             <button className="main" disabled={blocked} onClick={() => act('restart', selected)}>
               <RotateCw className={busy ? 'spin' : ''} />
-              {busy ? 'Restarting…' : sleep ? 'Wake & restart' : 'Restart Xbox'}
+              {busy ? 'Checking restart…' : sleep ? 'Wake & restart' : activity?.warn ? 'Review restart…' : 'Restart Xbox'}
             </button>
             <div role="status" className={err ? 'error' : success ? 'success' : ''}>
               {err ? (
@@ -190,10 +270,27 @@ function Panel() {
                 'Select the console to restart.'
               )}
             </div>
-            {b && seen > 0 && (
+            {b && (
               <footer>
-                Checked {new Date(seen).toLocaleTimeString()}
-                {b.activity && '  ·  ' + b.activity}
+                {watchUntil ? (
+                  <button className="watch" title="Stop checking for changes" onClick={() => act('stopWatch')}>
+                    <BellOff /> Stop watch
+                  </button>
+                ) : (
+                  <button className="watch" disabled={locked || !seen || !['On','Off','ConnectedStandby'].includes(b.power)}
+                    title="Alert me to a power return or new activity for one hour, even when minimized"
+                    onClick={() => act('watch', selected)}>
+                    <Bell /> Watch for 1 hour
+                  </button>
+                )}
+                <button className="inspect" disabled={locked} onClick={() => act('diagnose', selected)}>
+                  <Radio /> Connection details
+                </button>
+                <div className="checked">
+                  {seen > 0 ? 'Checked ' + new Date(seen).toLocaleTimeString() : 'Status unavailable'}
+                  {watchUntil > 0 && ' · Watching until ' + new Date(watchUntil).toLocaleTimeString()}
+                </div>
+                {watchResult && <div role="status" className="watch-result">{watchResult}</div>}
               </footer>
             )}
           </>
