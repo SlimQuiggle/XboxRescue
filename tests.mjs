@@ -3,7 +3,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Account, timed } from './src/api.ts'
 import { diagnose } from './src/diagnostics.ts'
-import { Notice, Observation, ChangeWatch, boxInfo, checkPower, safeError, activityInfo, DeliveryError } from './src/core.ts'
+import { Notice, Observation, ChangeWatch, boxInfo, checkPower, safeError, activityInfo, DeliveryError, sameActivity, matchTitle } from './src/core.ts'
+import { friendDirectory, suggestedPlayer, friendsOnXbox, playerDetail, playerInfo, readPresence, sameTitle } from './src/presence.ts'
 
 // Fail closed if new production HTTP calls appear outside a per-test stub.
 globalThis.fetch = async () => {
@@ -237,7 +238,7 @@ test('missing foreground data never means idle and stale app metadata is discard
   replies(t, {result:[target]}, {powerState:'On'})
   await a.list()
   const box = await a.status(target.id)
-  assert.equal(activityInfo(box).label, 'Player activity unknown')
+  assert.equal(activityInfo(box).label, 'No Xbox activity reported')
   assert.equal(activityInfo({...box,playing:true}).label, 'Media playing')
   assert.equal(activityInfo(boxInfo({...target,focusAppAumid:'Dashboard!App'})).label, 'Dashboard open')
 })
@@ -343,4 +344,273 @@ test('command acknowledgment without a visible power transition is reported sepa
 test('request timeout and unexpected exceptions do not expose raw errors', async () => {
   assert.ok(!safeError(Error('private')).includes('private'))
   await assert.rejects(timed(new Promise(() => {}), 'deadline reached', 10), /deadline reached/)
+})
+
+const player = { xuid: '12345678901234567', tag: 'Player Two#1234' }
+const title = { id: '77', name: 'Adventure', state: 'Active', placement: 'Full' }
+const online = {
+  state: 'Online', xuid: player.xuid,
+  devices: [
+    { type: 'PC', titles: [{ ...title, name: 'Wrong PC game' }] },
+    { type: 'XboxOne', titles: [
+      { ...title, name: 'Home', id: '750323071' },
+      { ...title, name: 'Paused title', placement: 'Background' },
+      { ...title, name: 'Old game', state: 'Inactive' }, title,
+    ] },
+  ],
+}
+test('read-only gamertag lookup encodes the suffix and uses the exact returned profile ID', async t => {
+  const a = fakeAccount()
+  const calls = replies(t, {profileUsers:[{id:player.xuid,settings:[
+    {id:'Gamertag',value:'OldTag'}, {id:'UniqueModernGamertag',value:player.tag},
+  ]}]}, online)
+  const chosen = await a.resolvePlayer('  '+player.tag+' ')
+  assert.deepEqual(chosen,player)
+  assert.deepEqual(await a.presence(chosen), {kind:'title',title:'Adventure',id:'77'})
+  assert.ok(calls[0].url.includes('/gt(Player%20Two%231234)/'))
+  assert.equal(calls[1].url, 'https://userpresence.xboxlive.com/users/xuid('+player.xuid+')?level=all')
+  assert.ok(calls.every(c => c.method === 'GET' && !c.body && c.headers['x-xbl-contract-version']==='3'))
+})
+
+test('invalid gamertags and mismatch responses never select or report another profile', async t => {
+  const a = fakeAccount()
+  const calls = replies(t, 404, {profileUsers:[]}, {...online,xuid:'123'})
+  await assert.rejects(a.resolvePlayer('../bad)'),/gamertag/)
+  await assert.rejects(a.resolvePlayer('NotFound'),/not found/)
+  await assert.rejects(a.resolvePlayer('NoResult'),/identify/)
+  assert.equal((await a.presence(player)).kind,'unavailable')
+  assert.equal((await a.presence({...player,xuid:'1)?test'})).kind,'unavailable')
+  assert.equal(calls.length,3)
+})
+
+test('profile presence does not mistake offline history, hidden titles or other devices for gameplay', () => {
+  for (const data of [
+    null, {}, {state:'Cloaked'}, {...online,state:'Offline',lastSeen:{titleName:'Old game'}},
+    {...online,devices:[online.devices[0],{type:'iOS',titles:[title]}]},
+    {...online,devices:null}, {...online,devices:[null]},
+  ]) {
+    const p = readPresence(data)
+    assert.equal(playerInfo(p).active,false)
+    assert.equal(p.title,'')
+  }
+  for (const type of ['XboxOne','Scarlett','XboxSeriesX','XboxSeriesS','Xbox360','Xbox Series X']) {
+    const parse = titles => readPresence({...online,devices:[{type,titles}]})
+    assert.equal(parse([null,{}, {...title,state:'Inactive'}]).kind,'console')
+    assert.equal(parse([{...title,name:'Xbox Home'}]).kind,'home')
+    assert.equal(parse([{...title,id:'750323071',name:'Accueil'}]).kind,'home')
+    assert.equal(parse([{...title,name:'Example',state:'active',isGame:true}]).kind,'game')
+    assert.equal(parse([{...title,placement:'Suspended'}]).title,'')
+  }
+})
+
+test('shared account uses /me, and no profile failures are treated as idle', async t => {
+  const a = fakeAccount()
+  const calls = replies(t, online, 403, 429, Error('private'))
+  assert.equal((await a.presence()).title,'Adventure')
+  assert.equal(calls[0].url,'https://userpresence.xboxlive.com/users/me?level=all')
+  for (let i=0;i<3;i++) assert.equal((await a.presence()).kind,'unavailable')
+})
+
+test('profile title can identify a game without claiming a console or a player at the controls', async t => {
+  const a = fakeAccount()
+  const reads = []
+  t.mock.method(globalThis,'fetch',async (url,init) => {
+    reads.push([init.method,url])
+    if (url.includes('userpresence.')) return Response.json(online)
+    if (url.includes('peoplehub.')) return Response.json({people:[]})
+    if (url.includes('/consoles/')) return Response.json({powerState:'On'})
+    if (url.includes('/installedApps')) return Response.json({result:[{titleId:77,isGame:true,name:'Adventure'}]})
+    throw Error('Unexpected call')
+  })
+  const box = await a.activity(target.id, player)
+  assert.equal(box.title,'')
+  assert.equal(box.game,false)
+  assert.equal(activityInfo(box).label,'Game active on Xbox')
+  assert.equal(box.presence.kind,'game')
+  assert.equal(box.presence.title,'Adventure')
+  assert.equal(reads.length,5)
+  assert.ok(reads.every(([method])=>method==='GET'))
+  assert.ok(!JSON.stringify(box).includes(player.xuid))
+})
+
+test('console and profile titles can disagree, and a game is not hidden by media playback', () => {
+  const b=boxInfo({...target,playbackState:'Playing'})
+  b.presence=readPresence(online)
+  matchTitle(b,[
+    {aumid:' Example!Game ',name:'Console game',isGame:'True',titleId:'123'},
+    {titleId:77,contentType:'Game',name:'Adventure'},
+  ])
+  assert.equal(activityInfo(b).label,'Game open')
+  assert.equal(activityInfo(b).detail,'Console game')
+  assert.equal(b.presence.title,'Adventure')
+  assert.equal(b.presence.kind,'game')
+})
+
+test('a missing installed title is retried and ambiguous package matches are not guessed', async t => {
+  const a = fakeAccount()
+  const apps=[{aumid:'Example!Game',name:'Game',isGame:true},{aumid:'Example!Other',name:'Other'}]
+  const calls=replies(t,{result:[]},{result:apps})
+  const b=boxInfo(target)
+  await a.describe(b)
+  await a.describe(b)
+  assert.equal(b.title,'Game')
+  assert.equal(calls.length,2)
+  const partial=boxInfo({...target,focusAppAumid:'Example'})
+  matchTitle(partial,apps)
+  assert.equal(partial.title,'')
+  matchTitle(partial,apps.slice(0,1))
+  assert.equal(partial.title,'Game')
+})
+
+test('review checks power, focus, playback and profile activity even with no foreground', () => {
+  const b=boxInfo({...target,focusAppAumid:''})
+  b.presence=readPresence(online)
+  assert.equal(sameActivity(b,structuredClone(b)),true)
+  for (const change of [
+    {power:'Unknown'},{focus:'Other'},{playing:true},{id:'other'},
+    {presence:readPresence(null)}, {presence:{...b.presence,id:'78'}},
+    {presence:{...b.presence,title:'Other'}},
+  ]) assert.equal(sameActivity(b,{...b,...change}),false)
+  assert.throws(()=>checkPower({...b,power:'Unknown'},'Reboot'),Notice)
+  assert.throws(()=>checkPower(b,'WakeUp'),Notice)
+})
+
+test('watch can detect a new game from profile activity alone', () => {
+  const b=boxInfo({...target,focusAppAumid:''})
+  const watch=new ChangeWatch(b)
+  const playing={...b,presence:readPresence(online)}
+  assert.equal(watch.observe(playing),'waiting')
+  assert.equal(watch.observe(playing),'activity')
+})
+
+test('a profile going private or offline with the same console title does not trigger the watch', () => {
+  const b=boxInfo(target)
+  const watch=new ChangeWatch({...b,presence:readPresence(online)})
+  for (const presence of [readPresence(null), readPresence({state:'Offline'})]) {
+    assert.equal(watch.observe({...b,presence}),'waiting')
+    assert.equal(watch.observe({...b,presence}),'waiting')
+  }
+})
+
+test('profile stays visible during a console outage but no power or foreground is inferred', async t => {
+  const a=fakeAccount()
+  a.linked.set(target.id,target)
+  t.mock.method(globalThis,'fetch',async url=>url.includes('userpresence.') ?
+    Response.json(online) : new Response(null,{status:503}))
+  const box=await a.activity(target.id,player,true)
+  assert.equal(box.power,'Unknown')
+  assert.equal(box.focus,'')
+  assert.equal(box.presence.title,'Adventure')
+  assert.throws(()=>checkPower(box,'Reboot'),Notice)
+  await assert.rejects(a.activity(target.id,player),/503/)
+})
+
+const detail={Device:'XboxOne',State:'Active',TitleId:'77',PresenceText:'Adventure',IsGame:true,RichPresenceText:'Playing co-op'}
+const friend={xuid:player.xuid,uniqueModernGamertag:player.tag,realName:'Private value',
+  presenceState:'Online',presenceDetails:[detail]}
+test('friends show active Xbox titles and shared activity only, with no account IDs or unrelated profile fields',()=>{
+  const data={people:[friend,
+    {...friend,gamertag:'NotActive',presenceState:'Offline'},
+    {...friend,isCloaked:true},
+    {...friend,presenceDetails:[{...detail,State:'LastSeen'}]},
+    {...friend,presenceDetails:[{...detail,Device:'PC'}]},
+    {...friend,presenceDetails:[null,{}]},null,
+  ]}
+  const {friends}=friendsOnXbox(data)
+  assert.equal(friends.length,1)
+  assert.equal(friends[0].tag,player.tag)
+  assert.equal(playerDetail(friends[0].presence),'Adventure · Playing co-op')
+  assert.ok(!JSON.stringify(friends).includes(player.xuid))
+  assert.ok(!JSON.stringify(friends).includes('Private value'))
+  const pinned=friendsOnXbox(data,player)
+  assert.equal(pinned.friends.length,0)
+  assert.deepEqual(pinned.pinned,friends[0].presence)
+})
+
+test('friend activity can match the foreground game without the signed-in account playing',async t=>{
+  const a=fakeAccount()
+  const reads=[]
+  t.mock.method(globalThis,'fetch',async (url,init)=>{
+    reads.push({method:init.method,url,version:init.headers['x-xbl-contract-version']})
+    if(url.includes('peoplehub.'))return Response.json({people:[friend]})
+    if(url.includes('userpresence.'))return Response.json({state:'Offline'})
+    if(url.includes('installedApps'))return Response.json({result:[{aumid:target.focusAppAumid,titleId:77,name:'Adventure',isGame:true}]})
+    return Response.json(target)
+  })
+  const b=await a.activity(target.id)
+  assert.ok(reads.every(c=>c.method==='GET'))
+  assert.ok(reads.some(c=>c.url==='https://peoplehub.xboxlive.com/users/me/people/friends/decoration/presenceDetail' && c.version==='7'))
+  assert.equal(b.presence.kind,'offline')
+  assert.equal(b.friends[0].tag,player.tag)
+  assert.equal(sameTitle(b,b.friends[0].presence),true)
+  assert.equal(sameTitle({...b,titleId:'78'},b.friends[0].presence),false)
+  assert.equal(sameTitle({...b,power:'ConnectedStandby'},b.friends[0].presence),false)
+  assert.equal(sameActivity({...b,friends:[]},b),false)
+  const watch = new ChangeWatch({...b,friends:[]})
+  assert.equal(watch.observe(b),'waiting')
+  assert.equal(watch.observe(b),'activity')
+})
+
+test('friends lookup failures and pinned profile failures are independent', async t=>{
+  const a=fakeAccount()
+  let failFriends=false
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(url.includes('peoplehub.'))return failFriends ? new Response(null,{status:503}) : Response.json({people:[friend]})
+    if(url.includes('userpresence.'))return failFriends ? Response.json(online) : new Response(null,{status:503})
+    if(url.includes('installedApps'))return Response.json({result:[]})
+    return Response.json({powerState:'On'})
+  })
+  const b=await a.activity(target.id,player)
+  assert.equal(b.players[0].presence.title,'Adventure')
+  assert.equal(b.players[0].presence.doing,'Playing co-op')
+  assert.deepEqual(b.friends,[])
+  failFriends=true
+  const next=await a.activity(target.id,player)
+  assert.equal(next.presence.title,'Adventure')
+  assert.equal(next.players[0].presence.doing,undefined)
+  assert.equal(next.friends,null)
+})
+
+test('rich presence is shown only for the active Xbox title',()=>{
+  const p=readPresence({...online,devices:[{type:'XboxOne',titles:[
+    {...title,state:'Inactive',activity:[{richPresence:'Old level'}]},
+    {...title,activity:{richPresence:'In the lobby'}},
+  ]}]})
+  assert.equal(playerDetail(p),'Adventure · In the lobby')
+})
+
+test('always check the signed-in profile and every selected player even if focus is blank',async t=>{
+  const a=fakeAccount()
+  const calls=[]
+  const second={xuid:'999',tag:'OtherPlayer'}
+  t.mock.method(globalThis,'fetch',async (url,init)=>{
+    calls.push(url)
+    if (url.includes('peoplehub.'))return Response.json({people:[]})
+    if (url.includes('installedApps'))return Response.json({result:[{titleId:77,isGame:true,name:'Adventure'}]})
+    if (url.includes('/consoles/'))return Response.json({powerState:'On',loginState:null,focusAppAumid:''})
+    if (url.includes('xuid(999)'))return new Response(null,{status:403})
+    if (url.includes('xuid('))return Response.json(online)
+    return Response.json({...online,xuid:'555'})
+  })
+  const b=await a.activity(target.id,[player,second])
+  assert.equal(b.presence.title,'Adventure')
+  assert.equal(b.players[0].presence.kind,'game')
+  assert.match(b.players[1].presence.reason,/denied/)
+  assert.equal(activityInfo(b).label,'Game active on Xbox')
+  assert.match(activityInfo(b).detail,/Player Two#1234/)
+  assert.equal(calls.filter(url=>url.includes('userpresence.')).length,3)
+  assert.equal(sameActivity(b,{...b,players:b.players.slice(1)}),false)
+  assert.ok(!JSON.stringify(b).includes(player.xuid))
+})
+test('only a unique numeric match in the friend list can be suggested',()=>{
+  const friends=friendDirectory({people:[{gamertag:'Test Player#1234',xuid:'88'},{gamertag:'TestPlayer',xuid:'99'}]})
+  assert.equal(suggestedPlayer(friends,'TestPlayer')?.xuid,'88')
+  assert.equal(suggestedPlayer(friends.slice(1),'TestPlayer'),undefined)
+  assert.equal(suggestedPlayer([...friends,{tag:'TestPlayer55',xuid:'44'}],'TestPlayer'),undefined)
+})
+test('signed in, dashboard, missing service and media do not report an idle Xbox',()=>{
+  const b=boxInfo({id:'x',powerState:'On',loginState:'SignedIn'})
+  assert.equal(activityInfo(b).label,'Profile signed in')
+  assert.equal(activityInfo({...b,playing:true}).label,'Media playing')
+  assert.equal(activityInfo({...b,signedIn:false,presence:readPresence(null)}).label,'Couldn’t verify activity')
 })

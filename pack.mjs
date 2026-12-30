@@ -16,7 +16,8 @@ import { createPackageFromFiles, extractFile } from '@electron/asar'
 import electron from 'electron'
 
 const root = import.meta.dirname
-const release = join(root, 'release-1.4')
+const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version
+const release = join(root, 'release-' + version)
 const name = 'Xbox Rescue'
 const portable = join(release, name)
 const runtime = dirname(electron)
@@ -89,8 +90,9 @@ for (const file of files) {
 runtimeFiles.push('resources/app.asar')
 
 function zip(cwd, title, members) {
-  const dest = join(outputs, 'Xbox-Rescue-' + title + '.zip')
-  const temp = join(outputs, '.Xbox-Rescue-' + title + '.new.zip')
+  const base = 'XboxRescue-v' + version + '-' + title
+  const dest = join(outputs, base + '.zip')
+  const temp = join(outputs, '.' + base + '.new.zip')
   const run = (args) => execFileSync(tar, args, { cwd, windowsHide: true, encoding: 'utf8' })
   run(['-a', '-cf', temp, ...members])
   const entries = new Set(run(['-tf', temp]).trim().replaceAll('\\', '/').split(/\r?\n/))
@@ -102,9 +104,9 @@ function zip(cwd, title, members) {
 }
 zip(
   release,
-  'Windows',
+  'win-x64',
   runtimeFiles.map((file) => name + '/' + file),
 )
-zip(root, 'Source', source)
+zip(root, 'source', source)
 
 
