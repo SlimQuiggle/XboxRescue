@@ -3,7 +3,8 @@ import { join } from 'node:path'
 import fs from 'node:fs'
 import { Account } from './api.ts'
 import { diagnose } from './diagnostics.ts'
-import { Notice, DeliveryError, Observation, ChangeWatch, activityInfo, checkPower, safeError, wait, type Box, type Power } from './core.ts'
+import { Notice, DeliveryError, Observation, ChangeWatch, activityInfo, regulars, matchingFriends, sameActivity, checkPower, safeError, wait, type Box, type Power } from './core.ts'
+import { playerDetail, playerInfo, validPlayer, type Player } from './presence.ts'
 declare const TEST_BUILD: boolean
 if (TEST_BUILD) app.setPath('userData', join(process.cwd(), 'test-data'))
 app.setName('Xbox Rescue')
@@ -25,7 +26,11 @@ if (!TEST_BUILD && !app.requestSingleInstanceLock()) {
 }
 
 let dash: BrowserWindow, auth: Account | undefined, watch: ChangeWatch | undefined
+let groups = new Map<string,Player[]>()
+const playersFor = (id:string) => groups.get(id) ?? groups.get('*') ?? []
 const state = {
+  tags: [] as string[],
+  hint: '',
   watchUntil: 0,
   watchResult: '',
   signed: false,
@@ -135,8 +140,8 @@ async function refresh(background = false) {
     const target = current()
     if (watch && target?.id !== watch.id) stopWatch()
     if (target) {
-      const b = await a.status(target.id)
-      await a.describe(b)
+      state.tags = playersFor(target.id).map(p=>p.tag)
+      const b = await a.activity(target.id, playersFor(target.id), true)
       if (a !== auth) return
       Object.assign(target, b)
       updateWatch(target)
@@ -156,6 +161,45 @@ async function refresh(background = false) {
       push()
     }
   }
+}
+async function selectPlayer(input: unknown, remove = false) {
+  const a = auth
+  const id = current()?.id
+  if (!a || !id || !state.signed || state.busy || state.refreshing || typeof input !== 'string')
+    throw new Notice('Wait for the Xbox check to finish.')
+  state.refreshing = true
+  push()
+  try {
+    const existing = playersFor(id)
+    let next:Player[]
+    if (remove) next = existing.filter(p=>p.tag!==input)
+    else {
+      const p = await a.resolvePlayer(input)
+      if (a !== auth || id !== state.selected) return
+      if (a.ownerId===p.xuid || existing.some(row=>row.xuid===p.xuid))
+        throw new Notice('This player is already checked.')
+      next = [...existing,p]
+    }
+    const updated = new Map(groups)
+    updated.delete('*')
+    if (next.length) updated.set(id,next)
+    else updated.delete(id)
+    if (updated.size) {
+      if (!safeStorage.isEncryptionAvailable()) throw new Notice('Windows secure storage is unavailable.')
+      save('player.bin', safeStorage.encryptString(JSON.stringify([...updated])))
+    } else fs.rmSync(path('player.bin'), { force: true })
+    stopWatch()
+    groups = updated
+    state.tags = next.map(p=>p.tag)
+    state.hint = a.hint = ''
+    fs.rmSync(path('player-hint.txt'), {force:true})
+    state.seen = 0
+    state.error = state.message = ''
+    state.success = false
+  } finally {
+    if (a === auth) { state.refreshing = false; push() }
+  }
+  await refresh(true)
 }
 async function login() {
   if (state.login || state.signed) return
@@ -190,7 +234,9 @@ function signOut() {
   stopWatch()
   auth?.close()
   auth = undefined
+  groups.clear()
   Object.assign(state, {
+    tags: [], hint: '',
     signed: false,
     success: false,
     login: false,
@@ -202,7 +248,9 @@ function signOut() {
     error: '',
     seen: 0,
   })
+  fs.rmSync(path('player-hint.txt'), {force:true})
   fs.rmSync(path('profile.bin'), { force: true })
+  fs.rmSync(path('player.bin'), { force: true })
   push()
 }
 async function reboot(selected: string) {
@@ -223,6 +271,37 @@ async function reboot(selected: string) {
   const report = (text: string) => {
     state.message = text
     push()
+  }
+  const review = async (cmd: Power) => {
+    checkPower(b, cmd)
+    const wake = cmd === 'WakeUp'
+    const consoleInfo = activityInfo(b)
+    const profiles = regulars(b).map(({tag,presence:p}) =>
+      tag + ' · ' + playerInfo(p).label + ' · ' + playerDetail(p))
+    const same = matchingFriends(b)
+    const visible = same.length ? same : (b.friends ?? [])
+    const friends = visible.slice(0, 3).map(f => f.tag + ' · ' + playerDetail(f.presence))
+    if (visible.length > 3) friends.push('and ' + (visible.length - 3) + ' more')
+    const answer = await dialog.showMessageBox(dash, {
+      type: 'warning', title: 'Xbox Rescue',
+      message: (wake ? 'Wake ' : 'Restart ') + b.name + '?',
+      detail: [
+        wake ? 'Xbox reports standby.' : consoleInfo.label + ' · ' + consoleInfo.detail,
+        profiles.join('\n'),
+        ...(friends.length ? [(same.length ? 'Same title on Xbox' : 'Friends on Xbox') + '\n' + friends.join('\n')] : []),
+        'Profile activity may be on another Xbox. Missing activity does not mean the console is free.',
+        wake ? 'You’ll review the restart after the console wakes.' :
+          'Restarting disconnects everyone and may lose unsaved progress.',
+      ].join('\n\n'),
+      buttons: ['Cancel', wake ? 'Wake and check' : 'Restart anyway'], defaultId: 0, cancelId: 0,
+    })
+    if (answer.response !== 1) return false
+    report('Rechecking activity…')
+    const previous = { ...b }
+    update(await a.activity(selected, playersFor(selected)))
+    if (!sameActivity(previous, b))
+      throw new Notice('Activity changed. No restart sent. Check the console again.')
+    return true
   }
   const run = async (cmd: Power) => {
     checkPower(b, cmd)
@@ -264,32 +343,19 @@ async function reboot(selected: string) {
   }
   try {
     const wasSleeping = b.power === 'ConnectedStandby'
-    const fresh = await a.status(selected)
+    const fresh = await a.activity(selected, playersFor(selected))
     update(fresh)
     if (wasSleeping && fresh.power === 'ConnectedStandby') {
+      if (!await review('WakeUp')) return report('Cancelled. No wake or restart sent.')
       await run('WakeUp')
-      update(await a.status(selected))
+      update(await a.activity(selected, playersFor(selected)))
       if (b.power !== 'On') throw new Notice('Xbox is not ready. No restart sent.')
     } else if (wasSleeping && fresh.power === 'On') {
       throw new Notice('Xbox already woke up. Check who’s playing before restarting.')
     }
-    if (!['On', 'Unknown'].includes(b.power))
+    if (b.power !== 'On')
       throw new Notice('Power status changed. Refresh and try again when online.')
-    if (activityInfo(b).warn) {
-      await a.describe(b)
-      push()
-      const { label, detail } = activityInfo(b)
-      const answer = await dialog.showMessageBox(dash, {
-        type: 'warning', title: 'Xbox Rescue', message: label + ' · ' + b.name,
-        detail: detail + '\nRestarting will disconnect anyone playing and may lose unsaved progress.',
-        buttons: ['Cancel', 'Restart anyway'], defaultId: 0, cancelId: 0,
-      })
-      if (answer.response !== 1) return report('Cancelled. No restart sent.')
-      const previous = { ...b }
-      update(await a.status(selected))
-      if (b.power !== 'On' || b.focus !== previous.focus || b.playing !== previous.playing)
-        throw new Notice('Activity changed. No restart sent. Check the console again.')
-    }
+    if (!await review('Reboot')) return report('Cancelled. No restart sent.')
     const start = Date.now()
     const result = await run('Reboot')
     if (result === 'returned') {
@@ -304,6 +370,9 @@ async function reboot(selected: string) {
       report('Xbox is online. Command accepted, but the restart could not be verified.')
       log('Restart acknowledged without observed shutdown')
     }
+    const after = await a.activity(selected, playersFor(selected), true).catch(() => null)
+    if (after) update(after)
+    else state.seen = 0
   } catch (e) {
     problem(e)
   } finally {
@@ -329,6 +398,12 @@ async function panel(key: string, arg: any) {
       break
     case 'refresh':
       void refresh().catch(problem)
+      break
+    case 'friends':
+      return auth?.directory.map(p=>p.tag) ?? []
+    case 'player':
+    case 'removePlayer':
+      await selectPlayer(arg,key==='removePlayer')
       break
     case 'watch':
       if (arg === state.selected && !watch) beginWatch()
@@ -357,6 +432,7 @@ async function panel(key: string, arg: any) {
       if (!state.busy && !state.refreshing && state.boxes.some((b) => b.id === arg)) {
         stopWatch()
         state.selected = arg
+        state.seen = 0
         state.message = ''
         void refresh().catch(problem)
       }
@@ -377,6 +453,21 @@ async function launch() {
     } catch {
       state.error = 'Saved session unavailable. Please sign in again.'
     }
+  }
+  if (!TEST_BUILD && state.signed && fs.existsSync(path('player.bin'))) {
+    try {
+      const saved = JSON.parse(safeStorage.decryptString(fs.readFileSync(path('player.bin'))))
+      if (validPlayer(saved)) groups.set('*',[saved])
+      else if (Array.isArray(saved) && saved.every(x=>Array.isArray(x) && typeof x[0]==='string' &&
+          Array.isArray(x[1]) && x[1].every(validPlayer))) groups = new Map(saved)
+      else throw new Notice('Invalid player.')
+    } catch {
+      state.message = 'Could not load the saved player. Choose a gamertag again.'
+    }
+  }
+  if (!TEST_BUILD && auth && !groups.size && fs.existsSync(path('player-hint.txt'))) {
+    try { state.hint = auth.hint = fs.readFileSync(path('player-hint.txt'),'utf8').trim().slice(0,32) }
+    catch { /* Optional local search term. */ }
   }
   if (!TEST_BUILD && process.argv.includes('--diagnose')) {
     const run = async (a: Account) => {
@@ -399,15 +490,17 @@ async function launch() {
     }
   })
   dash = new BrowserWindow({
-    title: 'Xbox Rescue',
+    title: 'Xbox Rescue ' + app.getVersion(),
     width: 478,
-    height: 658,
+    height: 716,
     minWidth: 415,
     minHeight: 590,
     autoHideMenuBar: true,
     backgroundColor: '#0d1418',
     show: false,
     webPreferences: {
+      offscreen: TEST_BUILD,
+      backgroundThrottling: !TEST_BUILD,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -421,7 +514,10 @@ async function launch() {
     if (!TEST_BUILD) dash.show()
   })
   dash.on('closed', () => app.quit())
-  dash.on('focus', () => dash.flashFrame(false))
+  dash.on('focus', () => {
+    dash.flashFrame(false)
+    if (!TEST_BUILD && current() && Date.now() - state.seen > 15000) void refresh(true).catch(problem)
+  })
   await dash.loadFile(join(__dirname, 'index.html'))
   if (state.signed) {
     await refresh().catch(problem)

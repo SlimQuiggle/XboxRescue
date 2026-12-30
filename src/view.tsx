@@ -15,8 +15,10 @@ import {
   Radio,
   Bell,
   BellOff,
+  UserRound,
 } from 'lucide-react'
-import { activityInfo, type Box } from './core.ts'
+import { activityInfo, onDashboard, regulars, matchingFriends, type Box } from './core.ts'
+import { playerDetail, playerInfo, tagKey, sameTitle, type Friend } from './presence.ts'
 import type { Diagnostics } from './diagnostics.ts'
 import './view.css'
 const bridge = (window as any).rescue
@@ -104,8 +106,46 @@ function Report({ report }: { report: Diagnostics }) {
     </>
   )
 }
+function Friends({ box }: { box: Box }) {
+  const same = matchingFriends(box)
+  const others = (box.friends || []).filter(f => !same.includes(f))
+    .sort((a, b) => Number(b.presence.kind === 'game') - Number(a.presence.kind === 'game'))
+  const row = (f: Friend) => (
+    <div className="friend" key={f.tag}>
+      <strong>{f.tag}</strong>
+      <span>{playerDetail(f.presence)}</span>
+    </div>
+  )
+  const shown = !same.length && !box.title ? others.slice(0, 2) : []
+  const more = others.slice(shown.length)
+  return (
+    <div className="friends">
+      {same.length > 0 && <>
+        <strong className="match">Same title on Xbox</strong>
+        {same.map(row)}
+      </>}
+      {!!shown.length && <>
+        <strong>Friends active on Xbox</strong>
+        {shown.map(row)}
+      </>}
+      {!!more.length && (
+        <details>
+          <summary>{same.length || shown.length ? 'Other friends on Xbox' : 'Friends active on Xbox'} ({more.length})</summary>
+          {more.map(row)}
+        </details>
+      )}
+      {same.length || others.length
+        ? <div className="scope">Xbox doesn’t confirm which console they’re using.</div>
+        : <span>{box.friends ? 'No other friends shared Xbox activity.' : 'Xbox friends list unavailable.'}</span>}
+    </div>
+  )
+}
 function Panel() {
   const [details, show] = useState(false)
+  const [editing, edit] = useState(false)
+  const [tag, setTag] = useState('')
+  const [choices, setChoices] = useState<string[]>([])
+  const [expired, expire] = useState(false)
   const [report, record] = useState<Diagnostics>()
   const [checking, checkingNow] = useState(false)
   const [state, set] = useState<any>(),
@@ -118,6 +158,12 @@ function Panel() {
       .then(set)
       .catch((e: Error) => issue(e.message))
   }, [])
+  useEffect(() => {
+    expire(false)
+    if (!state?.seen) return
+    const timer = setTimeout(() => expire(true), Math.max(0, state.seen + 60000 - Date.now()))
+    return () => clearTimeout(timer)
+  }, [state?.seen])
   async function act(key: string, arg?: string) {
     issue('')
     try {
@@ -133,6 +179,7 @@ function Panel() {
         return
       }
       await bridge.call(key, arg)
+      if (['player','logout','removePlayer'].includes(key)) { edit(false); setTag(''); setChoices([]) }
       if (key === 'copy') {
         mark(true)
         setTimeout(() => mark(false), 2000)
@@ -142,13 +189,25 @@ function Panel() {
     }
   }
   if (!state) return <main>{error || 'Loading…'}</main>
-  const { signed, boxes, selected, refreshing, busy, code, login, seen, message, success, watchUntil, watchResult } = state
+  const { signed, boxes, selected, refreshing, busy, code, login, message, success, watchUntil, watchResult, tags, hint } = state
+  const seen = expired ? 0 : state.seen
   const b: Box | undefined = boxes.find((box: Box) => box.id === selected)
   const locked = busy || refreshing
   const sleep = b?.power === 'ConnectedStandby'
-  const activity = b && seen && b.power === 'On' ? activityInfo(b) : null
+  const activity = b && seen ? activityInfo(b) : null
+  const people = b && seen ? regulars(b) : []
+  people.sort((a,b)=> Number(playerInfo(b.presence).active)-Number(playerInfo(a.presence).active))
+  const active = people.filter(f=>playerInfo(f.presence).active)
+  const direct = seen && b?.power==='On' && (b.playing || (b.focus && !onDashboard(b)) || (!active.length && (b.focus || b.signedIn)))
+  const matches = choices.filter(t=>tagKey(t).includes(tagKey(tag)))
+  async function setup() {
+    issue('')
+    setTag(hint || '')
+    edit(true)
+    try { setChoices(await bridge.call('friends')) } catch { setChoices([]) }
+  }
   const blocked =
-    !b || !seen || locked || b.manage === false || !['ConnectedStandby', 'On', 'Unknown'].includes(b.power)
+    !b || !seen || locked || b.manage === false || !['ConnectedStandby', 'On'].includes(b.power)
   const status =
     (
       { On: 'Reported on', ConnectedStandby: 'Asleep', Off: 'Reported off', SystemUpdate: 'Updating' } as Record<
@@ -163,8 +222,41 @@ function Panel() {
         ? 'Xbox is offline. Turn it on and refresh.'
         : b?.power === 'SystemUpdate'
           ? 'Please wait for the system update to finish.'
-          : 'Restarting interrupts anyone playing.'
+          : !seen ? (refreshing ? 'Checking Xbox activity…' : 'Check again before connecting or restarting.')
+          : b?.power === 'Unknown' ? 'Unable to verify console power. Restart disabled.'
+          : active.length || direct ? 'Check with the player before connecting or restarting.'
+          : 'Missing activity doesn’t mean the Xbox is free.'
   const err = error || state.error
+  if (editing && signed) return (
+    <main className="details player-settings">
+      <header>
+        <button aria-label="Back to Xbox Rescue" disabled={locked} onClick={() => { edit(false); issue(''); setTag('') }}><ArrowLeft /></button>
+        Players on this Xbox
+      </header>
+      <section>
+        <h1>Add a player</h1>
+        <p>Your signed-in account is always checked. Add the other people who use {b?.name || 'this console'}.</p>
+        <form onSubmit={e => { e.preventDefault(); if (!locked && tag.trim()) void act('player', tag.trim()) }}>
+          <label htmlFor="gamertag">Search friends or enter an exact gamertag</label>
+          <input id="gamertag" autoComplete="off" spellCheck={false} autoFocus maxLength={32}
+            placeholder="Include numbers and any # suffix" disabled={locked} value={tag}
+            onChange={e => { setTag(e.target.value); issue('') }} />
+          {matches.length > 0 && <div className="choices">{matches.map(t=>
+            <button key={t} type="button" disabled={locked || tags.includes(t)} onClick={()=>act('player',t)}>
+              <UserRound /> {t} <span>{tags.includes(t) ? 'Added' : 'Add'}</span>
+            </button>)}</div>}
+          {tag && !matches.length && <p>No matching friends found. Check the complete gamertag before adding it.</p>}
+          <button className="main" disabled={locked || !tag.trim() || (!!hint && tagKey(tag)===tagKey(hint))} type="submit">
+            {refreshing ? 'Checking…' : 'Add gamertag'}
+          </button>
+        </form>
+        {error && <p role="alert" className="error">{error}</p>}
+        {tags.length > 0 && <div className="choices">{tags.map((t:string)=>
+          <button key={t} disabled={locked} onClick={()=>act('removePlayer',t)}>{t}<span>Remove</span></button>)}</div>}
+        <p>Only activity shared with your account is visible. Player choices are encrypted on this PC. Changing them stops the current watch.</p>
+      </section>
+    </main>
+  )
   if (details && signed && b) return (
     <main className="details">
       <header>
@@ -183,12 +275,12 @@ function Panel() {
     </main>
   )
   return (
-    <main>
+    <main className={signed && b ? 'linked' : ''}>
       <header>
         <span className="logo">
           <Activity size={20} strokeWidth={2.7} />
         </span>
-        Xbox Rescue
+        Xbox Rescue <span className="version">v{process.env.APP_VERSION}</span>
         {signed && (
           <button className="quiet" disabled={busy} onClick={() => act('logout')}>
             <LogOut /> Sign out
@@ -196,7 +288,7 @@ function Panel() {
         )}
       </header>
       <section>
-        <ConsoleArt />
+        {(!signed || !b) && <ConsoleArt />}
         {signed ? (
           <>
             <div className="identity">
@@ -230,28 +322,44 @@ function Panel() {
                 )}
                 <button
                   className="refresh"
-                  title="Refresh console status"
-                  aria-label="Refresh console status"
+                  title="Refresh console and player activity without connecting"
+                  aria-label="Refresh console and player activity"
                   disabled={locked}
                   onClick={() => act('refresh')}
                 >
                   <RefreshCw className={refreshing ? 'spin' : ''} />
-                  {!b && 'Refresh'}
+                  {b ? 'Check now' : 'Refresh'}
                 </button>
               </div>
             </div>
-            {activity && (
-              <div className={'activity' + (activity.warn ? ' caution' : '')}>
-                <Gamepad2 size={22} />
-                <div>
-                  <strong>{activity.label}</strong>
-                  <span title={activity.detail}>{activity.detail}</span>
-                </div>
+            {b && <>
+              <div aria-live="polite" className={'summary ' + (direct || active.length ? 'occupied' : 'uncertain')}>
+                <div className="summary-label"><Gamepad2 size={21}/>{direct ? 'This Xbox' : active.length ? 'Player activity' : 'Activity check'}</div>
+                <h2>{activity?.label || (refreshing ? 'Checking activity…' : 'Check again')}</h2>
+                <div className="summary-detail">{activity?.detail || 'Waiting for a fresh reading.'}</div>
+                {!!active.length && !direct && <small>Xbox doesn’t identify the console for this profile.</small>}
               </div>
-            )}
-            <button className="main" disabled={blocked} onClick={() => act('restart', selected)}>
+              <div className="signals">
+                <div className="players-head"><strong>Players</strong>
+                  <button className="change" disabled={locked} onClick={setup}>{tags.length ? 'Manage players' : '+ Add player'}</button>
+                </div>
+                {people.map(({tag:name,presence:p},i)=>{
+                  const status = playerInfo(p)
+                  return <div className={'person' + (status.active?' active':'')} key={name+i}>
+                    <UserRound size={18}/>
+                    <div><strong>{name}</strong>
+                      {name===b.suggestion && <small>Possible friend match</small>}
+                      <span>{playerDetail(p)}</span></div>
+                    <span className="badge">{sameTitle(b,p) ? 'Same title' : status.label}</span>
+                  </div>
+                })}
+                {!!b.suggestion && !!seen && <button className="own" disabled={locked} onClick={()=>act('player',b.suggestion)}>Save {b.suggestion}</button>}
+                {seen > 0 && <Friends box={b} />}
+              </div>
+            </>}
+            <button className={'main' + (b ? ' restart' : '')} disabled={blocked} onClick={() => act('restart', selected)}>
               <RotateCw className={busy ? 'spin' : ''} />
-              {busy ? 'Checking restart…' : sleep ? 'Wake & restart' : activity?.warn ? 'Review restart…' : 'Restart Xbox'}
+              {busy ? 'Checking restart…' : sleep ? 'Review wake & restart…' : 'Review restart…'}
             </button>
             <div role="status" className={err ? 'error' : success ? 'success' : ''}>
               {err ? (

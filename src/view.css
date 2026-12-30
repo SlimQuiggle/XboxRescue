@@ -49,6 +49,7 @@ header {
   width: 28px;
   height: 28px;
 }
+.version { font-size: 12px; font-weight: 500; color: var(--hint); letter-spacing: 0; }
 button,
 select {
   font: inherit;
@@ -141,32 +142,58 @@ select {
   width: 14px;
   height: 14px;
 }
-.activity {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 10px 14px;
-  margin: -6px 0 14px;
-  border-radius: 12px;
+.linked section { padding: 9px 24px 16px; }
+
+.linked .meta { margin: 0 auto 10px; gap: 6px; flex-wrap: wrap; }
+.refresh, .own, .change { color: var(--mint); font-weight: 550; }
+.signals {
   text-align: left;
-  background: #ffffff09;
-  color: #ccd9df;
+  border: 1px solid #ffffff16;
+  background: #ffffff05;
+  border-radius: 14px;
+  margin-bottom: 14px;
+  padding: 0 14px 12px;
 }
-.activity.caution {
-  color: #ffcc8a;
-  background: #ffb74e11;
+.summary {
+  border-radius: 14px;
+  text-align: left;
+  padding: 14px 18px 16px;
+  margin: 0 0 12px;
+  background: #1b2b35;
+  color: #c6e3f5;
+  border: 1px solid #375161;
+  overflow-wrap: anywhere;
 }
-.activity svg { flex: none; }
-.activity div { min-width: 0; }
-.activity span {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--hint);
-  font-size: 13px;
-  margin-top: 2px;
-}
+.summary.occupied { background: #352817; color: #ffcc80; border-color: #89612c; }
+.summary-label, .players-head, .person { display: flex; align-items: center; gap: 9px; }
+.summary-label { text-transform: uppercase; font-size: 12px; letter-spacing: 1.2px; font-weight: 650; }
+.summary h2 { color: inherit; margin: 5px 0 4px; font-size: 25px; line-height: 1.16; letter-spacing: -0.5px; }
+.summary-detail { color: #fff; font-size: 16px; font-weight: 550; }
+.summary small { display: block; color: #d4cbc0; font-size: 12px; margin-top: 7px; }
+.players-head { padding: 5px 0; }
+.change { font-size: 13px; margin-left: auto; padding-inline: 4px; }
+.person { border-top: 1px solid #ffffff16; padding: 10px 0; text-align: left; }
+.person > svg { flex-shrink: 0; color: #8ea0ad; }
+.person div { min-width: 0; overflow-wrap: anywhere; }
+.person div span, .person small { display: block; font-size: 13px; color: var(--hint); margin-top: 2px; }
+.person .badge { margin-left: auto; color: #bac8d0; padding: 4px 7px; border-radius: 7px; background: #ffffff09; font-size: 12px; flex-shrink: 0; max-width: 38%; }
+.person.active > svg, .person.active div span, .active .badge { color: #ffd08c; }
+.active .badge { background: #ffcc8014; }
+.choices { max-height: 155px; overflow: auto; margin: 10px 0; }
+.choices button { width: 100%; color: white; margin-bottom: 4px; background: #ffffff09; justify-content: flex-start; }
+.choices span { margin-left: auto; color: var(--mint); }
+.scope { color: #acbcc6; font-size: 12px; }
+.linked section { padding-top: 18px; }
+.friends { padding-top: 10px; font-size: 13px; color: var(--hint); }
+.friends > strong { display: block; font-weight: 600; color: #e3eeee; }
+.friends > .match { color: #ffcc8a; }
+.friends .scope { margin: 6px 0 0; }
+.friend { display: flex; align-items: baseline; gap: 10px; justify-content: space-between; margin-top: 6px; }
+.friend strong { color: #f4f8fa; max-width: 52%; overflow-wrap: anywhere; }
+.friend span { color: #ffcc8a; text-align: right; overflow-wrap: anywhere; }
+.friends summary { cursor: pointer; color: var(--mint); }
+.friend + details { margin-top: 8px; }
+.friends { border-top: 1px solid #ffffff16; }
 .main {
   background: var(--mint);
   color: #0e291f;
@@ -188,6 +215,32 @@ select {
 .main:active:enabled {
   transform: translateY(1px);
 }
+.main.restart {
+  background: #203138;
+  color: #edf5f3;
+  border: 1px solid #3b4c53;
+  height: 46px;
+  font-size: 15px;
+}
+.main.restart:hover:enabled { background: #2a3c43; }
+.player-settings section { padding: 30px; }
+.player-settings form { margin-top: 24px; }
+.player-settings label { font-weight: 600; }
+.player-settings input {
+  display: block;
+  width: 100%;
+  font: inherit;
+  font-size: 16px;
+  margin: 8px 0 18px;
+  padding: 12px;
+  color: #fff;
+  background: #ffffff08;
+  border: 1px solid #ffffff30;
+  border-radius: 8px;
+}
+.player-settings input:focus { outline: 2px solid var(--mint); }
+.own { margin: 10px auto 22px; }
+.linked [role='status'] { margin-top: 9px; }
 [role='status'],
 p,
 .cancel {
@@ -202,7 +255,7 @@ footer {
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
 }
 .watch, .inspect {
   display: inline-flex;
