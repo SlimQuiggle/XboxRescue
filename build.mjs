@@ -29,6 +29,9 @@ await build({
   outfile: dir + '/view.js',
   jsx: 'automatic',
   drop: ['console', 'debugger'],
-  define: { 'process.env.NODE_ENV': '"production"' },
+  define: {
+    'process.env.NODE_ENV': '"production"',
+    'process.env.APP_VERSION': JSON.stringify(JSON.parse(fs.readFileSync('package.json', 'utf8')).version),
+  },
 })
 fs.copyFileSync('src/index.html', dir + '/index.html')

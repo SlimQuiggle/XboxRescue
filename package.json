@@ -1,7 +1,7 @@
 {
   "name": "xbox-rescue",
-  "version": "1.4.0",
-  "description": "",
+  "version": "1.6.0",
+  "description": "Check Xbox and player activity before connecting or restarting a shared console.",
   "main": "dist/main.cjs",
   "scripts": {
     "build": "node build.mjs",
